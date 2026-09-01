@@ -46,3 +46,4 @@ go.work
 /.dev
 /sway-yasm
 /dist
+/.local/
