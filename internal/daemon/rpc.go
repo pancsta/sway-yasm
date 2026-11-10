@@ -4,250 +4,374 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
-	"net/rpc"
 	"os"
 	"strings"
 	"syscall"
 	"time"
 
-	ss "github.com/pancsta/sway-yasm/internal/watcher/states"
+	am "github.com/pancsta/asyncmachine-go/pkg/machine"
+	arpc "github.com/pancsta/asyncmachine-go/pkg/rpc"
+
+	"github.com/pancsta/sway-yasm/internal/types"
+	ssw "github.com/pancsta/sway-yasm/internal/watcher/states"
 	usrCmds "github.com/pancsta/sway-yasm/pkg/usr-cmds"
 )
 
 // RPC
 
-var client *rpc.Client
+var _ = ss.WinList
 
-type RPCArgs struct {
-	WinID             int
-	SpaceNum          int
-	Workspace         string
-	PID               int
-	MouseFollowsFocus bool
-	ExePath           string
-	UsrCmd            string
-	UsrArgs           string
-	Clipboard         string
-}
+// WinListState lists the tracked windows in MRU order.
+func (d *Daemon) WinListState(e *am.Event) {
+	d.Mach.Remove1(ss.WinList, nil)
+	args := am.ParseArgs[types.AWinList](e.Args)
 
-// RemoteWinList is an RPC method
-func (d *Daemon) RemoteWinList(_ RPCArgs, reply *string) error {
-	ids := ""
-	for _, id := range d.winFocus {
-		ids += fmt.Sprintf("%s ", id)
-	}
-
-	*reply = ids
-	return nil
-}
-
-// RemoteFZFList is an RPC method
-func (d *Daemon) RemoteFZFListSwitcher(_ RPCArgs, reply *string) error {
-	ret := ""
-	// TODO extract
-	for i, id := range d.winFocus {
-		// skip current window
-		if i == 0 {
-			continue
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		focus, _ := d.winSnapshot()
+		ids := ""
+		for _, id := range focus {
+			ids += fmt.Sprintf("%s ", id)
 		}
 
-		data := d.winData[id]
-		display := strings.Replace(data.Output, "HEADLESS-", "H-", 1)
-		mark := data.Mark
-		if mark != "" {
-			mark = "[" + mark + "] "
+		d.reply(e, ss.WinList, args, ids)
+	})
+}
+
+var _ = ss.FzfListSwitcher
+
+// FzfListSwitcherState returns lines for the window switcher.
+func (d *Daemon) FzfListSwitcherState(e *am.Event) {
+	d.Mach.Remove1(ss.FzfListSwitcher, nil)
+	args := am.ParseArgs[types.AFzfListSwitcher](e.Args)
+
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		focus, winData := d.winSnapshot()
+		ret := ""
+		for i, id := range focus {
+			// skip the current window
+			if i == 0 {
+				continue
+			}
+
+			ret += formatFzfLine(winData[id], id)
 		}
-		// ret += fmt.Sprintf("%-*s (%s) %s| %-*s | %-*s | %-*s \n",
-		ret += fmt.Sprintf("%-*s | %-*s | %-*s | %s%-*s (%s) \n",
-			lenDisplay, maxLen(display, lenDisplay),
-			lenSpace, maxLen(data.Workspace, lenSpace),
-			lenApp, maxLen(data.App, lenApp),
-			mark,
-			lenTitle, maxLen(data.Title, lenTitle),
-			id,
-		)
-	}
 
-	*reply = ret
-	return nil
+		d.reply(e, ss.FzfListSwitcher, args, ret)
+	})
 }
 
-// RemoteFZFListPickWin is an RPC method
-func (d *Daemon) RemoteFZFListPickWin(_ RPCArgs, reply *string) error {
-	space := d.winData[d.winFocus[0]].Workspace
-	ret := ""
-	// TODO extract
-	for _, id := range d.winFocus {
-		data := d.winData[id]
-		// skip same workspace
-		if data.Workspace == space {
-			continue
+var _ = ss.FzfListPickWin
+
+// FzfListPickWinState returns lines for the window picker.
+func (d *Daemon) FzfListPickWinState(e *am.Event) {
+	d.Mach.Remove1(ss.FzfListPickWin, nil)
+	args := am.ParseArgs[types.AFzfListPickWin](e.Args)
+
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		focus, winData := d.winSnapshot()
+		space := ""
+		if len(focus) > 0 {
+			space = winData[focus[0]].Workspace
 		}
-		display := strings.Replace(data.Output, "HEADLESS-", "H-", 1)
-		mark := data.Mark
-		if mark != "" {
-			mark = "[" + mark + "] "
+		ret := ""
+		for _, id := range focus {
+			data := winData[id]
+			// skip the same workspace
+			if data.Workspace == space {
+				continue
+			}
+
+			ret += formatFzfLine(data, id)
 		}
-		// ret += fmt.Sprintf("%-*s (%s) %s| %-*s | %-*s | %-*s \n",
-		ret += fmt.Sprintf("%-*s | %-*s | %-*s | %s%-*s (%s) \n",
-			lenDisplay, maxLen(display, lenDisplay),
-			lenSpace, maxLen(data.Workspace, lenSpace),
-			lenApp, maxLen(data.App, lenApp),
-			mark,
-			lenTitle, maxLen(data.Title, lenTitle),
-			id,
-		)
-	}
 
-	*reply = ret
-	return nil
+		d.reply(e, ss.FzfListPickWin, args, ret)
+	})
 }
 
-// RemoteFZFListPickSpace is an RPC method
-func (d *Daemon) RemoteFZFListPickSpace(_ RPCArgs, reply *string) error {
-	currWin := d.FocusedWindow()
-	spaces, err := d.ListSpaces([]string{currWin.Output})
-	if err != nil {
-		log.Printf("error: %s", err)
-		return err
-	}
+var _ = ss.FzfListPickSpace
 
-	*reply = strings.Join(spaces, "\n")
-	return nil
-}
+// FzfListPickSpaceState returns lines for the workspace picker.
+func (d *Daemon) FzfListPickSpaceState(e *am.Event) {
+	d.Mach.Remove1(ss.FzfListPickSpace, nil)
+	args := am.ParseArgs[types.AFzfListPickSpace](e.Args)
 
-// RemoteShouldOpen is an RPC method
-func (d *Daemon) RemoteShouldOpen(args RPCArgs, reply *string) error {
-	if d.openedByPID == 0 {
-		*reply = "true"
-		d.openedByPID = args.PID
-		d.openedAt = time.Now()
-		return nil
-	}
-	// check if the holding process is alive
-	proc, _ := os.FindProcess(d.openedByPID)
-	timeoutOut := time.Now().Sub(d.openedAt) > pidTimeout
-	if dead := proc.Signal(syscall.Signal(0)); dead != nil || timeoutOut {
-		d.openedByPID = args.PID
-		d.openedAt = time.Now()
-		*reply = "true"
-	} else {
-		*reply = "false"
-	}
-
-	return nil
-}
-
-// RemoteFocusWinID is an RPC method
-func (d *Daemon) RemoteFocusWinID(args RPCArgs, _ *string) error {
-	log.Printf("focusing %d...", args.WinID)
-	err := d.FocusWinID(args.WinID)
-	if err != nil {
-		log.Printf("error: %s", err)
-		return err
-	}
-
-	return nil
-}
-
-// RemoteMoveSpaceToOutput is an RPC method
-func (d *Daemon) RemoteMoveSpaceToOutput(args RPCArgs, _ *string) error {
-	currentWin := d.FocusedWindow()
-	if currentWin.Output == "" {
-		err := errors.New("no focused window / output")
-		log.Printf("error: %s", err)
-
-		return err
-	}
-
-	err2 := d.MoveSpaceToOutput(args.Workspace, currentWin.Output, currentWin)
-	if err2 != nil {
-		return err2
-	}
-
-	return nil
-}
-
-// RemoteMoveWinToSpace is an RPC method
-func (d *Daemon) RemoteMoveWinToSpace(args RPCArgs, _ *string) error {
-	space := d.FocusedWindow().Workspace
-	if space == "" {
-		err := errors.New("no focused window / space")
-		log.Printf("error: %s", err)
-		return err
-	}
-	log.Printf("moving win %d to %s", args.WinID, space)
-	_, err := d.conn.RunSwayCommand(fmt.Sprintf(`[con_id="%d"] move workspace %s`, args.WinID, space))
-	if err != nil {
-		log.Printf("error: %s", err)
-		return err
-	}
-	err = d.FocusWinID(args.WinID)
-	if err != nil {
-		log.Printf("error: %s", err)
-		return err
-	}
-
-	return nil
-}
-
-// RemoteSetConfig is an RPC method
-func (d *Daemon) RemoteSetConfig(args RPCArgs, _ *string) error {
-	log.Printf("RemoteSetConfig %v...", args.MouseFollowsFocus)
-	d.MouseFollowsFocus = args.MouseFollowsFocus
-	if !d.MouseFollowsFocus {
-		// set the pointer to all the outputs
-		_, err := d.conn.RunSwayCommand(`input "*" map_to_output "*"`)
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		currWin := d.FocusedWindow()
+		spaces, err := d.ListSpaces([]string{currWin.Output})
 		if err != nil {
-			return err
+			d.replyErr(e, ss.FzfListPickSpace, args, err)
+			return
+		}
+
+		d.reply(e, ss.FzfListPickSpace, args, strings.Join(spaces, "\n"))
+	})
+}
+
+var _ = ss.ShouldOpen
+
+// ShouldOpenState checks and locks the singleton switcher.
+func (d *Daemon) ShouldOpenState(e *am.Event) {
+	d.Mach.Remove1(ss.ShouldOpen, nil)
+	args := am.ParseArgs[types.AShouldOpen](e.Args)
+	if args == nil {
+		d.replyErr(e, ss.ShouldOpen, nil, errors.New("missing args"))
+		return
+	}
+
+	// serialize the lock check in the machine handler
+	canOpen := false
+	if d.openedByPID == 0 {
+		canOpen = true
+	} else {
+		// check if the holding process is alive
+		proc, _ := os.FindProcess(d.openedByPID)
+		timeoutOut := time.Since(d.openedAt) > pidTimeout
+		if dead := proc.Signal(syscall.Signal(0)); dead != nil || timeoutOut {
+			canOpen = true
 		}
 	}
-
-	return nil
-}
-
-// RemoteGetPathFiles is an RPC method
-func (d *Daemon) RemoteGetPathFiles(args RPCArgs, ret *string) error {
-	log.Printf("RemoteGetPathFiles...")
-	<-d.watcher.Mach.When1(ss.AllRefreshed, nil)
-	log.Printf("AllRefreshed...")
-	d.watcher.ResultsLock.Lock()
-	defer d.watcher.ResultsLock.Unlock()
-	*ret += strings.Join(d.watcher.Results, "\n")
-
-	return nil
-}
-
-// RemoteExec is an RPC method
-func (d *Daemon) RemoteExec(args RPCArgs, ret *string) error {
-	log.Printf("RemoteExec...")
-	path := args.ExePath
-	_, err := d.conn.RunSwayCommand("exec " + path)
-	if err != nil {
-		return err
+	if canOpen {
+		d.openedByPID = args.PID
+		d.openedAt = time.Now()
 	}
 
-	return nil
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		if canOpen {
+			d.reply(e, ss.ShouldOpen, args, "true")
+			return
+		}
+
+		d.reply(e, ss.ShouldOpen, args, "false")
+	})
 }
 
-// RemoteWinToSpace is an RPC method
-func (d *Daemon) RemoteWinToSpace(args RPCArgs, ret *string) error {
-	log.Printf("RemoteWinToSpace...")
+var _ = ss.FocusWin
 
-	cw := d.FocusedWindow()
-	err2 := d.MoveWinToSpaceNum(cw.ID, args.SpaceNum)
-	if err2 != nil {
-		return err2
+// FocusWinState focuses a window by ID.
+func (d *Daemon) FocusWinState(e *am.Event) {
+	d.Mach.Remove1(ss.FocusWin, nil)
+	args := am.ParseArgs[types.AFocusWin](e.Args)
+	if args == nil {
+		d.replyErr(e, ss.FocusWin, nil, errors.New("missing args"))
+		return
 	}
 
-	return nil
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		log.Printf("focusing %d...", args.WinID)
+		err := d.FocusWinID(args.WinID)
+		if err != nil {
+			log.Printf("error: %s", err)
+		}
+
+		d.replyErr(e, ss.FocusWin, args, err)
+	})
 }
 
-// RemoteCopy is an RPC method
-func (d *Daemon) RemoteCopy(args RPCArgs, ret *string) error {
-	log.Printf("RemoteCopy...")
+var _ = ss.MoveSpaceToOutput
 
+// MoveSpaceToOutputState moves a workspace to the focused output.
+func (d *Daemon) MoveSpaceToOutputState(e *am.Event) {
+	d.Mach.Remove1(ss.MoveSpaceToOutput, nil)
+	args := am.ParseArgs[types.AMoveSpaceToOutput](e.Args)
+	if args == nil {
+		d.replyErr(e, ss.MoveSpaceToOutput, nil, errors.New("missing args"))
+		return
+	}
+
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		currentWin := d.FocusedWindow()
+		if currentWin.Output == "" {
+			err := errors.New("no focused window / output")
+			log.Printf("error: %s", err)
+			d.replyErr(e, ss.MoveSpaceToOutput, args, err)
+			return
+		}
+
+		err := d.MoveSpaceToOutput(args.Workspace, currentWin.Output, currentWin)
+		d.replyErr(e, ss.MoveSpaceToOutput, args, err)
+	})
+}
+
+var _ = ss.MoveWinToSpace
+
+// MoveWinToSpaceState moves a window to the focused workspace.
+func (d *Daemon) MoveWinToSpaceState(e *am.Event) {
+	d.Mach.Remove1(ss.MoveWinToSpace, nil)
+	args := am.ParseArgs[types.AMoveWinToSpace](e.Args)
+	if args == nil {
+		d.replyErr(e, ss.MoveWinToSpace, nil, errors.New("missing args"))
+		return
+	}
+
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		space := d.FocusedWindow().Workspace
+		if space == "" {
+			err := errors.New("no focused window / space")
+			log.Printf("error: %s", err)
+			d.replyErr(e, ss.MoveWinToSpace, args, err)
+			return
+		}
+
+		log.Printf("moving win %d to %s", args.WinID, space)
+		err := d.SwayMsg(`[con_id="%d"] move workspace %s`, args.WinID, space)
+		if err == nil {
+			err = d.FocusWinID(args.WinID)
+		} else {
+			d.pruneStaleWin(err, args.WinID)
+		}
+		if err != nil {
+			log.Printf("error: %s", err)
+		}
+		d.replyErr(e, ss.MoveWinToSpace, args, err)
+	})
+}
+
+var _ = ss.SetConfig
+
+// SetConfigState updates the daemon config.
+func (d *Daemon) SetConfigState(e *am.Event) {
+	d.Mach.Remove1(ss.SetConfig, nil)
+	args := am.ParseArgs[types.ASetConfig](e.Args)
+	if args == nil {
+		d.replyErr(e, ss.SetConfig, nil, errors.New("missing args"))
+		return
+	}
+
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		log.Printf("SetConfig %v...", args.MouseFollowsFocus)
+		d.MouseFollowsFocus = args.MouseFollowsFocus
+		var err error
+		if !d.MouseFollowsFocus {
+			// set the pointer to all the outputs
+			err = d.runSway(`input "*" map_to_output "*"`)
+		}
+
+		d.replyErr(e, ss.SetConfig, args, err)
+	})
+}
+
+var _ = ss.GetPathFiles
+
+// GetPathFilesState returns the executables from PATH.
+func (d *Daemon) GetPathFilesState(e *am.Event) {
+	d.Mach.Remove1(ss.GetPathFiles, nil)
+	args := am.ParseArgs[types.AGetPathFiles](e.Args)
+
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		ctx := d.Mach.NewStateCtx(ss.Start)
+		<-d.watcher.Mach.When1(ssw.AllRefreshed, ctx)
+		d.watcher.ResultsLock.Lock()
+		defer d.watcher.ResultsLock.Unlock()
+
+		d.reply(e, ss.GetPathFiles, args,
+			strings.Join(d.watcher.Results, "\n"))
+	})
+}
+
+var _ = ss.Exec
+
+// ExecState executes a path.
+func (d *Daemon) ExecState(e *am.Event) {
+	d.Mach.Remove1(ss.Exec, nil)
+	args := am.ParseArgs[types.AExec](e.Args)
+	if args == nil {
+		d.replyErr(e, ss.Exec, nil, errors.New("missing args"))
+		return
+	}
+
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		err := d.runSway("exec " + args.ExePath)
+		d.replyErr(e, ss.Exec, args, err)
+	})
+}
+
+var _ = ss.WinToSpace
+
+// WinToSpaceState moves the focused window to a workspace number.
+func (d *Daemon) WinToSpaceState(e *am.Event) {
+	d.Mach.Remove1(ss.WinToSpace, nil)
+	args := am.ParseArgs[types.AWinToSpace](e.Args)
+	if args == nil {
+		d.replyErr(e, ss.WinToSpace, nil, errors.New("missing args"))
+		return
+	}
+
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		cw := d.FocusedWindow()
+		err := d.MoveWinToSpaceNum(cw.ID, args.SpaceNum)
+		d.replyErr(e, ss.WinToSpace, args, err)
+	})
+}
+
+var _ = ss.Copy
+
+// CopyState copies text to the clipboard.
+func (d *Daemon) CopyState(e *am.Event) {
+	d.Mach.Remove1(ss.Copy, nil)
+	args := am.ParseArgs[types.ACopy](e.Args)
+	if args == nil {
+		d.replyErr(e, ss.Copy, nil, errors.New("missing args"))
+		return
+	}
+
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		err := d.copyToClipboard(args.Clipboard)
+		d.replyErr(e, ss.Copy, args, err)
+	})
+}
+
+var _ = ss.UsrCmd
+
+// UsrCmdState runs a registered user command.
+func (d *Daemon) UsrCmdState(e *am.Event) {
+	d.Mach.Remove1(ss.UsrCmd, nil)
+	args := am.ParseArgs[types.AUsrCmd](e.Args)
+	if args == nil {
+		d.replyErr(e, ss.UsrCmd, nil, errors.New("missing args"))
+		return
+	}
+
+	d.Mach.Fork(d.Mach.NewStateCtx(ss.Start), e, func() {
+		log.Printf("UsrCmd... %s", args.UsrCmd)
+
+		// init
+		var (
+			cmdRet string
+			err    error
+			cmdArg = parseFlags(strings.Trim(args.UsrArgs, " \n"))
+		)
+
+		// run
+		for name, fn := range usrCmds.Registered {
+			if name != args.UsrCmd {
+				continue
+			}
+			cmdRet, err = fn(d, cmdArg)
+			break
+		}
+
+		// err
+		if err != nil {
+			log.Printf("error: %s", err)
+			log.Printf("%s", cmdRet)
+			d.replyErr(e, ss.UsrCmd, args, err)
+			return
+		}
+
+		// ret
+		log.Printf("%s", cmdRet)
+		d.reply(e, ss.UsrCmd, args, cmdRet)
+	})
+}
+
+// ///// ///// /////
+
+// ///// HELPERS
+
+// ///// ///// /////
+
+// copyToClipboard passes the contents through listeners and copies them.
+func (d *Daemon) copyToClipboard(contents string) error {
 	// create a temp file
 	tmpFile, err := os.CreateTemp("", "sway-yasm-clip.txt")
 	if err != nil {
@@ -260,7 +384,6 @@ func (d *Daemon) RemoteCopy(args RPCArgs, ret *string) error {
 	}()
 
 	// pass the clipboard through listeners
-	contents := args.Clipboard
 	for _, fn := range usrCmds.Listeners["clipboard"] {
 		contents = fn.ClipListenerFunc(d, contents)
 	}
@@ -273,89 +396,88 @@ func (d *Daemon) RemoteCopy(args RPCArgs, ret *string) error {
 	tmpFile.Close()
 
 	// copy from file
-	err = d.SwayMsg(`exec "cat %s | wl-copy"`, tmpFile.Name())
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return d.SwayMsg(`exec "cat %s | wl-copy"`, tmpFile.Name())
 }
 
-func RemoteCall(method string, args RPCArgs) (string, error) {
-	// TODO timeout
-	log.Printf("rpcCall %s...", method)
-
-	var err error
-	url := rpcHost
-	if os.Getenv("YASM_DEBUG") != "" {
-		url = rpcHostDbg
-	}
-
-	if client == nil {
-		client, err = rpc.Dial("tcp", url)
-		if err != nil {
-			fmt.Println("rpc connection error, is the daemon running?")
-			os.Exit(1)
-		}
-	}
-	var reply string
-	err = client.Call(method, args, &reply)
-	if err != nil {
-		return "", err
-	}
-
-	return reply, nil
+// replyArgs is the common part of all RPC argument structs.
+type replyArgs interface {
+	GetId() string
+	GetClientID() string
 }
 
-// RemoteUsrCmd is an RPC method
-func (d *Daemon) RemoteUsrCmd(rpcArgs RPCArgs, rpcRet *string) error {
-	log.Printf("RemoteUsrCmd... " + rpcArgs.UsrCmd)
+// reply sends a successful RPC response.
+func (d *Daemon) reply(e *am.Event, state string, args replyArgs, result string) {
+	resp := &types.RpcResponse{
+		State:  state,
+		Result: result,
+	}
+	if args != nil {
+		resp.Id = args.GetId()
+		resp.ClientID = args.GetClientID()
+	}
 
-	// init
-	var (
-		cmdRet string
-		err    error
-		args   = parseFlags(strings.Trim(rpcArgs.UsrArgs, " \n"))
+	d.sendReply(e, resp)
+}
+
+// replyErr sends an RPC response, with an error if one is present.
+func (d *Daemon) replyErr(
+	e *am.Event, state string, args replyArgs, err error,
+) {
+	if err == nil {
+		d.reply(e, state, args, "")
+		return
+	}
+
+	resp := &types.RpcResponse{
+		State: state,
+		Err:   err.Error(),
+	}
+	if args != nil {
+		resp.Id = args.GetId()
+		resp.ClientID = args.GetClientID()
+	}
+
+	d.sendReply(e, resp)
+}
+
+// sendReply routes a response payload to the client which made the request.
+func (d *Daemon) sendReply(e *am.Event, resp *types.RpcResponse) {
+	if resp.ClientID == "" {
+		return
+	}
+
+	d.clientsMu.Lock()
+	srv := d.clients[resp.ClientID]
+	d.clientsMu.Unlock()
+	if srv == nil {
+		d.Logger.Printf("rpc reply error: no client %s", resp.ClientID)
+		return
+	}
+
+	ctx := d.Mach.NewStateCtx(ss.Start)
+	err := srv.SendPayload(ctx, e, &arpc.MsgSrvPayload{
+		Name:        resp.State,
+		Destination: resp.ClientID,
+		Data:        resp,
+	})
+	if err != nil {
+		d.Logger.Printf("rpc reply error: %s", err)
+	}
+}
+
+func formatFzfLine(data types.WindowData, id string) string {
+	display := strings.Replace(data.Output, "HEADLESS-", "H-", 1)
+	mark := data.Mark
+	if mark != "" {
+		mark = "[" + mark + "] "
+	}
+
+	return fmt.Sprintf("%-*s | %-*s | %-*s | %s%-*s (%s) \n",
+		lenDisplay, maxLen(display, lenDisplay),
+		lenSpace, maxLen(data.Workspace, lenSpace),
+		lenApp, maxLen(data.App, lenApp),
+		mark,
+		lenTitle, maxLen(data.Title, lenTitle),
+		id,
 	)
-
-	// run
-	for name, fn := range usrCmds.Registered {
-		if name != rpcArgs.UsrCmd {
-			continue
-		}
-		cmdRet, err = fn(d, args)
-		break
-	}
-
-	// err
-	if err != nil {
-		log.Printf("error: %s", err)
-		log.Printf("%s", cmdRet)
-		return err
-	}
-
-	// ret
-	log.Printf("%s", cmdRet)
-	*rpcRet = cmdRet
-	return nil
-}
-
-// SERVER
-
-func rpcServer(out *log.Logger, server any) {
-	err := rpc.Register(server)
-
-	if err != nil {
-		out.Fatal("register error:", err)
-	}
-	url := rpcHost
-	if os.Getenv("YASM_DEBUG") != "" {
-		url = rpcHostDbg
-	}
-
-	l, err := net.Listen("tcp", url)
-	if err != nil {
-		out.Fatal("listen error:", err)
-	}
-	rpc.Accept(l)
 }

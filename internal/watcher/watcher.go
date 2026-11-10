@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	amhelp "github.com/pancsta/asyncmachine-go/pkg/helpers"
 	am "github.com/pancsta/asyncmachine-go/pkg/machine"
-	"github.com/pancsta/asyncmachine-go/pkg/telemetry"
 	ss "github.com/pancsta/sway-yasm/internal/watcher/states"
 )
 
@@ -41,7 +41,7 @@ func New(ctx context.Context, logger *log.Logger) (*PathWatcher, error) {
 		lastRefresh: make(map[string]time.Time),
 	}
 	opts := &am.Opts{
-		ID: "watcher",
+		Id: "watcher",
 	}
 
 	if isAMDebug() {
@@ -55,19 +55,17 @@ func New(ctx context.Context, logger *log.Logger) (*PathWatcher, error) {
 		return nil, err
 	}
 
-	err = w.Mach.BindHandlers(w)
+	_, err = w.Mach.HandlersBind(w)
 	if err != nil {
 		return nil, err
 	}
 
-	w.Mach.SetTestLogger(logger.Printf, am.LogChanges)
-	w.Mach.SetLogArgs(am.NewArgsMapper([]string{"dir"}, 0))
-	if isAMDebug() {
-		err = telemetry.TransitionsToDBG(w.Mach, "")
-		if err != nil {
-			return nil, err
-		}
-	}
+	w.Mach.SemLogger().SetLogger(func(level am.LogLevel, msg string, args ...any) {
+		logger.Printf(msg, args...)
+	})
+	w.Mach.SemLogger().SetLevel(am.LogChanges)
+	w.Mach.SemLogger().SetArgsMapper(am.NewLogArgsMapper(0, []string{"dir"}))
+	amhelp.MachDebugEnv(w.Mach)
 
 	return w, nil
 }
@@ -78,7 +76,7 @@ func (w *PathWatcher) InitState(e *am.Event) {
 	w.watcher, err = fsnotify.NewWatcher()
 	if err != nil {
 		w.Mach.Remove1(ss.Init, nil)
-		w.Mach.AddErr(err)
+		w.Mach.AddErr(err, nil)
 	}
 }
 
@@ -91,7 +89,7 @@ func (w *PathWatcher) WatchingState(e *am.Event) {
 	dirs := strings.Split(path, string(os.PathListSeparator))
 
 	// start the loop (bound to this instance)
-	ctx := e.Machine.NewStateCtx(ss.Watching)
+	ctx := e.Machine().NewStateCtx(ss.Watching)
 	go w.watchLoop(ctx)
 
 	// subscribe
@@ -105,16 +103,17 @@ func (w *PathWatcher) WatchingState(e *am.Event) {
 		// create state per dir
 		err := w.watcher.Add(dir)
 		if err != nil {
-			e.Machine.AddErr(err)
+			e.Machine().AddErr(err, nil)
 		}
 
 		// create a state for each dir
 		state := am.New(ctx, ss.StatesDir, nil)
 		err = state.VerifyStates(ss.NamesDir)
 		if err != nil {
-			e.Machine.AddErr(err)
+			e.Machine().AddErr(err, nil)
 			continue
 		}
+		amhelp.MachDebugEnv(state)
 
 		w.dirState[dir] = state
 
@@ -129,7 +128,7 @@ func (w *PathWatcher) WatchingEnd(e *am.Event) {
 	for _, path := range paths {
 		err := w.watcher.Remove(path)
 		if err != nil {
-			e.Machine.AddErr(err)
+			e.Machine().AddErr(err, nil)
 		}
 	}
 }
@@ -152,7 +151,7 @@ func (w *PathWatcher) watchLoop(ctx context.Context) {
 				w.Mach.Remove1(ss.Watching, nil)
 				return
 			}
-			w.Mach.AddErr(err)
+			w.Mach.AddErr(err, nil)
 
 		case <-ctx.Done():
 			// state expired
@@ -162,7 +161,6 @@ func (w *PathWatcher) watchLoop(ctx context.Context) {
 }
 
 func (w *PathWatcher) ChangeEventState(e *am.Event) {
-	defer e.Machine.Remove1(ss.ChangeEvent, nil)
 	event := e.Args["fsnotify.Event"].(fsnotify.Event)
 
 	// exe
@@ -242,7 +240,7 @@ func (w *PathWatcher) RefreshingState(e *am.Event) {
 		// TODO returns deleted files on delete event
 		executables, err := listExecutables(dir)
 		if err != nil {
-			e.Machine.AddErr(err)
+			e.Machine().AddErr(err, nil)
 		}
 
 		w.Mach.Remove1(ss.Refreshing, am.A{
@@ -269,7 +267,7 @@ func (w *PathWatcher) RefreshingExit(e *am.Event) bool {
 	mut := e.Mutation()
 
 	// removing Init is a force shutdown
-	removeInit := mut.Type == am.MutationRemove && mut.StateWasCalled(ss.Init)
+	removeInit := mut.Type == am.MutationRemove && mut.IsCalled(w.Mach.Index1(ss.Init))
 
 	return len(w.ongoing) == 0 || removeInit
 }
