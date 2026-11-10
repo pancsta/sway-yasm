@@ -16,9 +16,6 @@ func main() {
 		logger.SetOutput(io.Discard)
 	}
 
-	// start the root command
-	err := cmds.GetRootCmd(logger).Execute()
-	if err != nil {
-		logger.Fatal("cobra error:", err)
-	}
+	// parse the CLI and run the selected command
+	cmds.Parse(logger)
 }

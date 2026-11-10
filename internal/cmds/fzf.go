@@ -1,56 +1,38 @@
 package cmds
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 
+	fzf "github.com/junegunn/fzf/src"
 	"github.com/pancsta/sway-yasm/internal/daemon"
-	"github.com/spf13/cobra"
 )
 
 // TODO gen fzf.yml for user overrides
-// TODO common fzf to prevent repetition of --no-sort etc
 
 const (
-	shellFzfSwitcher = `
-  fzf --no-sort \
-    --prompt 'Switcher: ' \
-    --layout=reverse --info=hidden \
-    --bind=space:accept,tab:offset-down,btab:offset-up
-`
-	shellFzfPickWin = `
-  fzf --no-sort \
-    --prompt 'Move which window to this workspace?: ' \
-    --layout=reverse --info=hidden \
-    --bind=space:accept,tab:offset-down,btab:offset-up
-`
-	shellFzfClipboard = `
-  fzf \
-    --prompt 'Copy which one to the clipboard?: ' \
-    --layout=reverse --info=hidden \
-    --bind=space:accept,tab:offset-down,btab:offset-up
-`
-	shellFzfPickSpace = `
-  fzf --no-sort \
-    --prompt 'Move which workspace to this output?: ' \
-    --layout=reverse --info=hidden \
-    --bind=space:accept,tab:offset-down,btab:offset-up
-`
-	shellFzfPath = `
-  fzf \
-    --prompt 'Run: ' \
-    --layout=reverse --info=hidden \
-    --bind=space:accept,tab:offset-down,btab:offset-up
-`
+	promptSwitcher  = "Switcher: "
+	promptPickWin   = "Move which window to this workspace?: "
+	promptClipboard = "Copy which one to the clipboard?: "
+	promptPickSpace = "Move which workspace to this output?: "
+	promptPath      = "Run: "
+
+	// fzfBind makes space accept and tab/btab scroll the list.
+	fzfBind = "space:accept,tab:offset-down,btab:offset-up"
 	// junegunn/seoul256.vim (light)
-	shellFzfLight = ` \
-    --color=bg+:#D9D9D9,bg:#E1E1E1,border:#C8C8C8,spinner:#719899,hl:#719872,fg:#616161,header:#719872,info:#727100,pointer:#E12672,marker:#E17899,fg+:#616161,preview-bg:#D9D9D9,prompt:#0099BD,hl+:#719899
-`
+	fzfLight = "--color=bg+:#D9D9D9,bg:#E1E1E1,border:#C8C8C8," +
+		"spinner:#719899,hl:#719872,fg:#616161,header:#719872,info:#727100," +
+		"pointer:#E12672,marker:#E17899,fg+:#616161,preview-bg:#D9D9D9," +
+		"prompt:#0099BD,hl+:#719899"
+
 	shellSwitcher = `
     foot --title "sway-yasm" sway-yasm fzf switcher
 `
@@ -68,21 +50,91 @@ const (
 `
 )
 
+// errFzfCanceled is returned when the user cancels an fzf selection.
+var errFzfCanceled = errors.New("fzf canceled")
+
+// runFZF runs the embedded fzf finder with the given prompt and returns the
+// selection.
+func runFZF(prompt string, noSort bool, input string) (string, error) {
+	args := []string{
+		"--prompt", prompt,
+		"--layout=reverse",
+		"--info=hidden",
+		"--bind=" + fzfBind,
+	}
+	if noSort {
+		args = append(args, "--no-sort")
+	}
+	if daemon.IsLightMode() {
+		args = append(args, fzfLight)
+	}
+
+	opts, err := fzf.ParseOptions(true, args)
+	if err != nil {
+		return "", err
+	}
+	// always render in the current terminal, never in a tmux/zellij popup
+	opts.Tmux = nil
+
+	// feed items without touching stdin
+	var lines []string
+	if input != "" {
+		lines = strings.Split(strings.TrimSuffix(input, "\n"), "\n")
+	}
+	in := make(chan string, len(lines))
+	for _, line := range lines {
+		in <- line
+	}
+	close(in)
+
+	// collect the selection without touching stdout
+	var mx sync.Mutex
+	var sel []string
+	opts.Input = in
+	opts.Printer = func(line string) {
+		mx.Lock()
+		sel = append(sel, line)
+		mx.Unlock()
+	}
+
+	code, err := fzf.Run(opts)
+	switch code {
+	case fzf.ExitOk:
+		mx.Lock()
+		defer mx.Unlock()
+		return strings.Join(sel, "\n"), nil
+	case fzf.ExitNoMatch, fzf.ExitInterrupt:
+		return "", errFzfCanceled
+	}
+	if err != nil {
+		return "", err
+	}
+
+	return "", fmt.Errorf("fzf exit code %d", code)
+}
+
 // ///// ///// /////
 
 // ///// FZF COMMANDS
 
 // ///// ///// /////
 
-func CmdFzfSwitcher(_ *cobra.Command, _ []string) {
+func CmdFzfSwitcher() {
+	ctx := context.Background()
+	c := newRpcClient()
+	defer c.Close()
+
 	// req the daemon
-	input, err := daemon.RemoteCall("Daemon.RemoteFZFListSwitcher", daemon.RPCArgs{})
+	input, err := c.FzfListSwitcher(ctx)
 	if err != nil {
 		log.Fatalf("rpc error: %s", err)
 	}
 
 	// run fzf
-	result, err := runFZF(shellFzfSwitcher, &input)
+	result, err := runFZF(promptSwitcher, true, input)
+	if errors.Is(err, errFzfCanceled) {
+		return
+	}
 	if err != nil {
 		log.Fatalf("fzf error: %s", err)
 	}
@@ -94,20 +146,27 @@ func CmdFzfSwitcher(_ *cobra.Command, _ []string) {
 	}
 
 	// focus the window
-	_, err = daemon.RemoteCall("Daemon.RemoteFocusWinID", daemon.RPCArgs{WinID: winID})
+	err = c.FocusWinID(ctx, winID)
 	if err != nil {
-		log.Fatalf("rpc error: %s", err)
+		log.Fatalf("error: %s", err)
 	}
 }
 
-func CmdFzfPickWin(_ *cobra.Command, _ []string) {
+func CmdFzfPickWin() {
+	ctx := context.Background()
+	c := newRpcClient()
+	defer c.Close()
+
 	// req the daemon
-	input, err := daemon.RemoteCall("Daemon.RemoteFZFListPickWin", daemon.RPCArgs{})
+	input, err := c.FzfListPickWin(ctx)
 	if err != nil {
 		log.Fatalf("rpc error: %s", err)
 	}
 	// run fzf
-	result, err := runFZF(shellFzfPickWin, &input)
+	result, err := runFZF(promptPickWin, true, input)
+	if errors.Is(err, errFzfCanceled) {
+		return
+	}
 	if err != nil {
 		log.Fatalf("fzf error: %s", err)
 	}
@@ -119,35 +178,40 @@ func CmdFzfPickWin(_ *cobra.Command, _ []string) {
 	}
 
 	// move the window to the current workspace
-	_, err = daemon.RemoteCall("Daemon.RemoteMoveWinToSpace", daemon.RPCArgs{WinID: winID})
+	err = c.MoveWinToSpace(ctx, winID)
 	if err != nil {
-		log.Fatalf("rpc error: %s", err)
+		log.Fatalf("error: %s", err)
 	}
 }
 
-func CmdFzfPickSpace(_ *cobra.Command, _ []string) {
+func CmdFzfPickSpace() {
+	ctx := context.Background()
+	c := newRpcClient()
+	defer c.Close()
+
 	// req the daemon
-	list, err := daemon.RemoteCall("Daemon.RemoteFZFListPickSpace", daemon.RPCArgs{})
+	list, err := c.FzfListPickSpace(ctx)
 	if err != nil {
 		log.Fatalf("rpc error: %s", err)
 	}
 
 	// run fzf to pick the workspace
-	result, err := runFZF(shellFzfPickSpace, &list)
+	result, err := runFZF(promptPickSpace, true, list)
+	if errors.Is(err, errFzfCanceled) {
+		return
+	}
 	if err != nil {
 		log.Fatalf("fzf error: %s", err)
 	}
 
 	// move the workspace to the current output
-	_, err = daemon.RemoteCall("Daemon.RemoteMoveSpaceToOutput", daemon.RPCArgs{
-		Workspace: strings.Trim(result, " \n"),
-	})
+	err = c.MoveSpaceToOutput(ctx, strings.Trim(result, " \n"))
 	if err != nil {
-		log.Fatalf("rpc error: %s", err)
+		log.Fatalf("error: %s", err)
 	}
 }
 
-func CmdFzfClipboard(_ *cobra.Command, _ []string) {
+func CmdFzfClipboard() {
 	shell := os.Getenv("SHELL")
 	if len(shell) == 0 {
 		shell = "sh"
@@ -163,10 +227,10 @@ func CmdFzfClipboard(_ *cobra.Command, _ []string) {
 	// parse json
 	var hist []string
 	err = json.Unmarshal(histJSON, &hist)
-	slices.Reverse(hist)
 	if err != nil {
 		log.Fatalf("json error: %s", err)
 	}
+	slices.Reverse(hist)
 
 	// prep fzf input
 	fzfInput := ""
@@ -180,7 +244,10 @@ func CmdFzfClipboard(_ *cobra.Command, _ []string) {
 	}
 
 	// run fzf
-	result, err := runFZF(shellFzfClipboard, &fzfInput)
+	result, err := runFZF(promptClipboard, false, fzfInput)
+	if errors.Is(err, errFzfCanceled) {
+		return
+	}
 	if err != nil {
 		log.Fatalf("fzf error: %s", err)
 	}
@@ -191,33 +258,41 @@ func CmdFzfClipboard(_ *cobra.Command, _ []string) {
 	}
 
 	// set the clipboard
-	_, err = daemon.RemoteCall("Daemon.RemoteCopy", daemon.RPCArgs{
-		Clipboard: hist[id],
-	})
+	ctx := context.Background()
+	c := newRpcClient()
+	defer c.Close()
+
+	err = c.Copy(ctx, hist[id])
 	if err != nil {
-		log.Fatalf("rpc error: %s", err)
+		log.Fatalf("error: %s", err)
 	}
 }
 
-func CmdFzfPath(_ *cobra.Command, _ []string) {
+func CmdFzfPath() {
+	ctx := context.Background()
+	c := newRpcClient()
+	defer c.Close()
+
 	// req the daemon
-	list, err := daemon.RemoteCall("Daemon.RemoteGetPathFiles", daemon.RPCArgs{})
+	list, err := c.GetPathFiles(ctx)
 	if err != nil {
 		log.Fatalf("rpc error: %s", err)
 	}
 
 	// run fzf
-	result, err := runFZF(shellFzfPath, &list)
+	result, err := runFZF(promptPath, false, list)
+	if errors.Is(err, errFzfCanceled) {
+		return
+	}
 	if err != nil {
 		log.Fatalf("fzf error: %s", err)
 	}
 
 	// return the picked exe
+	result = strings.TrimSpace(result)
 	log.Printf("path: %s", result)
-	result, err = daemon.RemoteCall("Daemon.RemoteExec", daemon.RPCArgs{
-		ExePath: result,
-	})
+	err = c.Exec(ctx, result)
 	if err != nil {
-		log.Fatalf("error: cant run %s", result)
+		log.Fatalf("error: cant run %s: %s", result, err)
 	}
 }

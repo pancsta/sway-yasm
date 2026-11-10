@@ -2,18 +2,27 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pancsta/gosway/ipc"
+	daemonstates "github.com/pancsta/sway-yasm/states"
 	"github.com/samber/lo"
+
+	amhelp "github.com/pancsta/asyncmachine-go/pkg/helpers"
+	am "github.com/pancsta/asyncmachine-go/pkg/machine"
+	arpc "github.com/pancsta/asyncmachine-go/pkg/rpc"
+	ssrpc "github.com/pancsta/asyncmachine-go/pkg/rpc/states"
 
 	"github.com/pancsta/sway-yasm/internal/types"
 	"github.com/pancsta/sway-yasm/internal/watcher"
@@ -27,21 +36,29 @@ const (
 	lenDisplay = 3
 	lenApp     = 15
 	lenTitle   = 40
-	rpcHost    = "localhost:7853"
-	rpcHostDbg = "localhost:7854"
 	// how long a PID can hold the switcher
 	pidTimeout = time.Second * 3
 )
 
+// ss are the daemon states, shared by all the RPC handlers.
+var ss = daemonstates.DaemonStates
+
 // config end
 
 type Daemon struct {
+	am.ExceptionHandler
+
+	Mach               *am.Machine
+	Mux                *arpc.Mux
+	clients            map[string]*arpc.Server
+	clientsMu          sync.Mutex
 	conn               *ipc.SwayConnection
 	MouseFollowsFocus  bool
 	watcher            *watcher.PathWatcher
 	ctx                context.Context
 	winFocus           []string
 	winData            map[string]types.WindowData
+	winMx              sync.Mutex
 	openedByPID        int
 	openedAt           time.Time
 	Autoconfig         bool
@@ -89,6 +106,22 @@ func (d *Daemon) Outputs() []string {
 func (d *Daemon) Start() {
 	var err error
 	d.ctx = context.Background()
+
+	// init the daemon state machine
+	opts := &am.Opts{
+		Id: "sway-yasm",
+	}
+	if isDev() {
+		opts.DontPanicToException = true
+	}
+	d.Mach, err = am.NewCommon(d.ctx, opts.Id, daemonstates.DaemonSchema,
+		daemonstates.DaemonStates.Names(), d, nil, opts)
+	if err != nil {
+		d.Logger.Fatal("error: ", err)
+	}
+	d.Mach.SetGroups(daemonstates.DaemonGroups, daemonstates.DaemonStates)
+	d.Mach.SemLogger().SetArgsMapper(amhelp.LogArgsMapper)
+	amhelp.MachDebugEnv(d.Mach)
 
 	d.winData = make(map[string]types.WindowData)
 	d.watcher, err = watcher.New(d.ctx, d.Logger)
@@ -141,7 +174,31 @@ func (d *Daemon) Start() {
 	s := subCon.Subscribe()
 	defer s.Close()
 
-	go rpcServer(d.Logger, d)
+	// start the daemon machine and the aRPC mux (one server per client)
+	d.Mach.Add1(ss.Start, nil)
+	d.clients = make(map[string]*arpc.Server)
+	d.Mux, err = arpc.NewMux(d.ctx, types.RpcAddr(), d.Mach.Id(), d.Mach,
+		&arpc.MuxOpts{
+			Parent:      d.Mach,
+			NewServerFn: d.newClientConn,
+		})
+	if err != nil {
+		d.Logger.Fatal("rpc error: ", err)
+	}
+	amhelp.MachDebugEnv(d.Mux.Mach)
+	d.Mux.Start(nil)
+	err = amhelp.WaitForAll(d.ctx, 2*time.Second,
+		d.Mux.Mach.When1(ssrpc.MuxStates.Ready, d.ctx))
+	if err != nil {
+		d.Logger.Fatal("rpc error: ", err)
+	}
+	d.Logger.Printf("aRPC listening on %s", types.RpcAddr())
+
+	// optional REPL, env-based
+	_, _ = arpc.MachReplEnv(d.Mach, &arpc.ReplOpts{
+		Args: types.ArgsRpc,
+	})
+
 	d.watcher.Start()
 	d.Logger.Printf("Listening for sway events...")
 
@@ -154,27 +211,12 @@ func (d *Daemon) Start() {
 					event.Container.Type)
 			}
 
-			// non-window container (divider) focused
-			if event.Container.ID == 0 {
-				space, err := conn.GetFocusedWorkspace()
-				if err != nil {
-					d.Logger.Printf("Err: %s", err)
-					continue
-				}
-				d.onSpaceFocus("focus", space)
-
+			// dispatch known window events as states
+			state := swayEventState(event.Change)
+			if state == "" {
 				continue
 			}
-
-			if event.Change == "focus" {
-				d.onFocus("focus", &event.Container)
-			}
-			if event.Change == "new" {
-				d.onFocus("new", &event.Container)
-			}
-			if event.Change == "close" {
-				d.onClose(&event.Container)
-			}
+			d.Mach.Add1(state, am.A{"event": event})
 
 		case err := <-s.Errors:
 			// TODO reconnect / backoff
@@ -182,6 +224,55 @@ func (d *Daemon) Start() {
 			os.Exit(1)
 		}
 	}
+}
+
+// newClientConn creates an aRPC server for a single mux connection and tracks
+// it by client ID, so replies can be routed back to the right client.
+func (d *Daemon) newClientConn(
+	mux *arpc.Mux, id string, _ net.Conn,
+) (*arpc.Server, error) {
+	// skip ServerOpts.Args on purpose: its unmarshaller only handles flat REPL
+	// args and would overwrite typed args sent by network clients
+	srv, err := arpc.NewServer(d.Mach.Context(), "", "sway-yasm-"+id, d.Mach,
+		&arpc.ServerOpts{
+			Parent: mux.Mach,
+		})
+	if err != nil {
+		return nil, err
+	}
+	amhelp.MachDebugEnv(srv.Mach)
+
+	ctx := d.Mach.NewStateCtx(ss.Start)
+	go func() {
+		select {
+		case <-srv.Mach.When1(ssrpc.ServerStates.HandshakeDone, ctx):
+		case <-srv.Mach.WhenDisposed():
+			return
+		case <-ctx.Done():
+			return
+		}
+
+		clientID := srv.ClientId()
+		if clientID == "" {
+			return
+		}
+
+		d.clientsMu.Lock()
+		d.clients[clientID] = srv
+		d.clientsMu.Unlock()
+
+		select {
+		case <-srv.Mach.WhenNot1(ssrpc.ServerStates.ClientConnected, ctx):
+		case <-srv.Mach.WhenDisposed():
+		case <-ctx.Done():
+		}
+
+		d.clientsMu.Lock()
+		delete(d.clients, clientID)
+		d.clientsMu.Unlock()
+	}()
+
+	return srv, nil
 }
 
 func (d *Daemon) defaultKeybinding(err error) error {
@@ -342,15 +433,18 @@ func (d *Daemon) parseNode(con *ipc.Node, space, output string) {
 			Title:     con.Name,
 			// TODO add marks to IPC
 			// Mark:      parseMarks(con.Marks),
-			App:  con.WindowProperties.Class,
-			Rect: con.Rect,
+			Floating: con.Type == "floating_con",
+			App:      con.WindowProperties.Class,
+			Rect:     con.Rect,
 		}
 		if con.AppID != nil {
 			data.App = con.AppID.(string)
 		}
 
+		d.winMx.Lock()
 		d.winData[id] = data
 		d.winFocus, _ = unshiftAndTrim(d.winFocus, id)
+		d.winMx.Unlock()
 	}
 
 	for _, node := range con.Nodes {
@@ -358,15 +452,135 @@ func (d *Daemon) parseNode(con *ipc.Node, space, output string) {
 	}
 }
 
+// ///// ///// /////
+
+// ///// SWAY EVENTS
+
+// ///// ///// /////
+
+// swayEventState maps a sway change event to its state.
+func swayEventState(change ipc.ChangeEvent) string {
+	switch change {
+	case "new":
+		return ss.WinNew
+	case "title":
+		return ss.WinTitle
+	case "floating":
+		return ss.WinFloating
+	case "focus":
+		return ss.WinFocus
+	case "close":
+		return ss.WinClose
+	}
+
+	return ""
+}
+
+// winEvent parses the sway event from the state args.
+func winEvent(e *am.Event) (ipc.Event, bool) {
+	event, ok := e.Args["event"].(ipc.Event)
+
+	return event, ok
+}
+
+var _ = ss.WinNew
+
+// WinNewState tracks a new window.
+func (d *Daemon) WinNewState(e *am.Event) {
+	event, ok := winEvent(e)
+	if !ok || event.Container.ID == 0 {
+		return
+	}
+
+	d.onFocus("new", &event.Container)
+}
+
+var _ = ss.WinFocus
+
+// WinFocusState tracks window focus.
+func (d *Daemon) WinFocusState(e *am.Event) {
+	event, ok := winEvent(e)
+	if !ok {
+		return
+	}
+
+	// non-window container (divider) focused
+	if event.Container.ID == 0 {
+		space, err := d.conn.GetFocusedWorkspace()
+		if err != nil {
+			d.Logger.Printf("error: %s", err)
+			return
+		}
+		d.onSpaceFocus("focus", space)
+
+		return
+	}
+
+	d.onFocus("focus", &event.Container)
+}
+
+var _ = ss.WinClose
+
+// WinCloseState untracks a closed window.
+func (d *Daemon) WinCloseState(e *am.Event) {
+	event, ok := winEvent(e)
+	if !ok {
+		return
+	}
+
+	d.onClose(&event.Container)
+}
+
+var _ = ss.WinTitle
+
+// WinTitleState updates a window title.
+func (d *Daemon) WinTitleState(e *am.Event) {
+	event, ok := winEvent(e)
+	if !ok {
+		return
+	}
+
+	id := strconv.Itoa(event.Container.ID)
+	d.winMx.Lock()
+	defer d.winMx.Unlock()
+	data, ok := d.winData[id]
+	if !ok {
+		return
+	}
+
+	data.Title = event.Container.Name
+	d.winData[id] = data
+}
+
+var _ = ss.WinFloating
+
+// WinFloatingState updates a window floating state.
+func (d *Daemon) WinFloatingState(e *am.Event) {
+	event, ok := winEvent(e)
+	if !ok {
+		return
+	}
+
+	id := strconv.Itoa(event.Container.ID)
+	d.winMx.Lock()
+	defer d.winMx.Unlock()
+	data, ok := d.winData[id]
+	if !ok {
+		return
+	}
+
+	data.Floating = event.Container.Type == "floating_con"
+	d.winData[id] = data
+}
+
 func (d *Daemon) onClose(c *ipc.Container) {
 	id := strconv.Itoa(c.ID)
 
-	// remove ID from winFocus
+	d.winMx.Lock()
 	d.winFocus = lo.Without(d.winFocus, id)
-
-	// remove from winData
 	data := d.winData[id]
 	delete(d.winData, id)
+	d.winMx.Unlock()
 
 	// run user scripts
 	for _, l := range usrCmds.Listeners["close"] {
@@ -395,19 +609,22 @@ func (d *Daemon) onFocus(event string, con *ipc.Container) {
 		Workspace: space.Name,
 		Title:     con.Name,
 		Mark:      parseMarks(con),
+		Floating:  con.Type == "floating_con",
 		Rect:      con.Rect,
 		App:       con.WindowProperties.Class,
 	}
 	if con.AppID != nil {
 		data.App = con.AppID.(string)
 	}
-	d.winData[id] = data
 
+	d.winMx.Lock()
+	d.winData[id] = data
 	var removed []string
 	d.winFocus, removed = unshiftAndTrim(d.winFocus, id)
 	for _, id := range removed {
 		delete(d.winData, id)
 	}
+	d.winMx.Unlock()
 
 	err = d.MouseToOutput(data.Output)
 	if err != nil {
@@ -421,39 +638,62 @@ func (d *Daemon) onFocus(event string, con *ipc.Container) {
 }
 
 func (d *Daemon) FocusedWindow() types.WindowData {
+	d.winMx.Lock()
+	defer d.winMx.Unlock()
+
 	if len(d.winFocus) < 1 {
 		return types.WindowData{}
 	}
-	id := d.winFocus[0]
 
-	return d.winData[id]
+	return d.winData[d.winFocus[0]]
 }
 
 func (d *Daemon) PrevWindow() types.WindowData {
+	d.winMx.Lock()
+	defer d.winMx.Unlock()
+
 	if len(d.winFocus) < 2 {
 		return types.WindowData{}
 	}
-	id := d.winFocus[1]
 
-	return d.winData[id]
+	return d.winData[d.winFocus[1]]
 }
 
 // TODO return []int
 func (d *Daemon) MruList() []string {
-	return d.winFocus
+	d.winMx.Lock()
+	defer d.winMx.Unlock()
+
+	return slices.Clone(d.winFocus)
 }
 
 func (d *Daemon) WindowById(id string) types.WindowData {
+	d.winMx.Lock()
+	defer d.winMx.Unlock()
+
 	return d.winData[id]
+}
+
+// winSnapshot returns a consistent copy of the MRU list and window data.
+func (d *Daemon) winSnapshot() ([]string, map[string]types.WindowData) {
+	d.winMx.Lock()
+	defer d.winMx.Unlock()
+
+	data := make(map[string]types.WindowData, len(d.winData))
+	for id, win := range d.winData {
+		data[id] = win
+	}
+
+	return slices.Clone(d.winFocus), data
 }
 
 func (d *Daemon) FocusWinID(id int) error {
 	err := d.SwayMsg(`[con_id=%d] focus`, id)
 	if err != nil {
-		return err
+		d.pruneStaleWin(err, id)
 	}
 
-	return nil
+	return err
 }
 
 func (d *Daemon) FocusSpace(name, output string) error {
@@ -479,10 +719,9 @@ func (d *Daemon) FocusSpace(name, output string) error {
 func (d *Daemon) SwayMsgs(msgs []string) error {
 	for _, msg := range msgs {
 		if isLog() {
-			fmt.Println(msg)
+			d.Logger.Printf("swaymsg %s", msg)
 		}
-		_, err := d.conn.RunSwayCommand(msg)
-		if err != nil {
+		if err := d.runSway(msg); err != nil {
 			return err
 		}
 	}
@@ -496,12 +735,46 @@ func (d *Daemon) SwayMsg(msg string, args ...any) error {
 	if isLog() {
 		d.Logger.Printf("swaymsg %s", cmd)
 	}
-	_, err := d.conn.RunSwayCommand(cmd)
-	if err != nil {
+
+	return d.runSway(cmd)
+}
+
+// runSway runs a sway command and includes the sway error reply, which is
+// printed as JSON on stdout.
+func (d *Daemon) runSway(msg string) error {
+	out, err := exec.Command("swaymsg", msg).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+
+	// extract the JSON error, eg "No matching node."
+	var replies []struct {
+		Error string `json:"error"`
+	}
+	detail := strings.TrimSpace(string(out))
+	if json.Unmarshal(out, &replies) == nil && len(replies) > 0 &&
+		replies[0].Error != "" {
+
+		detail = replies[0].Error
+	}
+	if detail == "" {
 		return err
 	}
 
-	return nil
+	return fmt.Errorf("%w: %s", err, detail)
+}
+
+// pruneStaleWin removes a window ID which no longer exists in sway.
+func (d *Daemon) pruneStaleWin(err error, id int) {
+	if err == nil || !strings.Contains(err.Error(), "No matching node") {
+		return
+	}
+
+	idStr := strconv.Itoa(id)
+	d.winMx.Lock()
+	d.winFocus = lo.Without(d.winFocus, idStr)
+	delete(d.winData, idStr)
+	d.winMx.Unlock()
 }
 
 func (d *Daemon) MouseToOutput(output string) error {
@@ -521,8 +794,7 @@ func (d *Daemon) MouseToOutput(output string) error {
 		return nil
 	}
 
-	_, err := d.conn.RunSwayCommand(fmt.Sprintf(
-		`input "*" map_to_output "%s"`, output))
+	err := d.runSway(fmt.Sprintf(`input "*" map_to_output "%s"`, output))
 	if err != nil {
 		return err
 	}
@@ -532,7 +804,15 @@ func (d *Daemon) MouseToOutput(output string) error {
 }
 
 func (d *Daemon) ListWindows() map[string]types.WindowData {
-	return d.winData
+	d.winMx.Lock()
+	defer d.winMx.Unlock()
+
+	data := make(map[string]types.WindowData, len(d.winData))
+	for id, win := range d.winData {
+		data[id] = win
+	}
+
+	return data
 }
 
 func (d *Daemon) MoveWinToSpaceNum(winID, spaceNum int) error {
@@ -546,21 +826,28 @@ func (d *Daemon) MoveWinToSpaceNum(winID, spaceNum int) error {
 
 func (d *Daemon) MoveWinToSpace(winID int, space string) error {
 	winIDStr := strconv.Itoa(winID)
-	win := d.winData[winIDStr]
 
-	if win.Workspace == space {
+	d.winMx.Lock()
+	win, ok := d.winData[winIDStr]
+	d.winMx.Unlock()
+
+	if ok && win.Workspace == space {
 		// skip already there
 		return nil
 	}
 
 	err := d.SwayMsg("[con_id=%d] move to workspace %s", winID, space)
 	if err != nil {
+		d.pruneStaleWin(err, winID)
 		return err
 	}
 
 	// set the new workspace
+	d.winMx.Lock()
+	win = d.winData[winIDStr]
 	win.Workspace = space
 	d.winData[winIDStr] = win
+	d.winMx.Unlock()
 
 	return nil
 }

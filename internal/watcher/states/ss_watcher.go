@@ -6,7 +6,7 @@ import am "github.com/pancsta/asyncmachine-go/pkg/machine"
 type S = am.S
 
 // States map defines relations and properties of states (for files).
-var States = am.Struct{
+var States = am.Schema{
 	Init: {Add: S{Watching}},
 
 	Watching: {
@@ -24,10 +24,11 @@ var States = am.Struct{
 	},
 	Refreshed:    {Multi: true},
 	AllRefreshed: {},
+	Exception:    {Multi: true},
 }
 
 // StatesDir map defines relations and properties of states (for directories).
-var StatesDir = am.Struct{
+var StatesDir = am.Schema{
 	Refreshing:   {Remove: groupRefreshed},
 	Refreshed:    {Remove: groupRefreshed},
 	DirDebounced: {Remove: groupRefreshed},
@@ -49,6 +50,7 @@ const (
 	Refreshing   = "Refreshing"
 	Refreshed    = "Refreshed"
 	AllRefreshed = "AllRefreshed"
+	Exception    = "Exception"
 
 	// dir-only states
 
@@ -58,9 +60,9 @@ const (
 
 // Names is an ordered list of all the state names for files.
 var Names = S{Init, Watching, ChangeEvent, Refreshing, Refreshed, AllRefreshed,
-	am.Exception}
+	Exception}
 
 // NamesDir is an ordered list of all the state names for directories.
-var NamesDir = S{Refreshing, Refreshed, DirDebounced, DirCached, am.Exception}
+var NamesDir = S{Refreshing, Refreshed, DirDebounced, DirCached, Exception}
 
 //#endregion

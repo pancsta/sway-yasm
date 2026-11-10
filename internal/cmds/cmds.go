@@ -1,7 +1,7 @@
 package cmds
 
 import (
-	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -11,172 +11,161 @@ import (
 	"strconv"
 	"strings"
 
+	arg "github.com/alexflint/go-arg"
 	"github.com/lithammer/dedent"
 	"github.com/pancsta/sway-yasm/internal/daemon"
-	"github.com/spf13/cobra"
+	"github.com/pancsta/sway-yasm/internal/rpcclient"
+	"github.com/pancsta/sway-yasm/internal/types"
 )
 
 var clipboardSanitize = regexp.MustCompile(`\s+`)
 
 // ///// ///// /////
 
-// ///// COBRAS
+// ///// ARGS
 
 // ///// ///// /////
 
-func mouseFollowsFocusFlag(cmd *cobra.Command) {
-	cmd.Flags().Bool("mouse-follows-focus", false,
-		"Calls 'input ... map_to_output OUTPUT' on each focus")
+// Args defines the sway-yasm CLI.
+type Args struct {
+	Daemon     *DaemonCmd     `arg:"subcommand:daemon" help:"Start tracking focus in sway"`
+	MRUList    *struct{}      `arg:"subcommand:mru-list" help:"Print a list of MRU window IDs"`
+	Fzf        *FzfCmd        `arg:"subcommand:fzf" help:"Pure FZF versions of the switcher and pickers"`
+	UsrCmd     *UsrCmd        `arg:"subcommand:usr-cmd" help:"Run a user command with a specific name and optional args"`
+	Switcher   *struct{}      `arg:"subcommand:switcher" help:"Show the window switcher window using foot"`
+	PickWin    *struct{}      `arg:"subcommand:pick-win" help:"Show the window picker using foot"`
+	PickSpace  *struct{}      `arg:"subcommand:pick-space" help:"Show the workspace picker using foot"`
+	Path       *struct{}      `arg:"subcommand:path" help:"Show the +x files from PATH using foot"`
+	WinToSpace *WinToSpaceCmd `arg:"subcommand:win-to-space" help:"Move the current window to a specific workspace"`
+	Config     *ConfigCmd     `arg:"subcommand:config" help:"Change the config of a running daemon process"`
+	Clipboard  *struct{}      `arg:"subcommand:clipboard" help:"Set the clipboard contents from the history"`
+	Help       *struct{}      `arg:"subcommand:help" help:"Show this help"`
 }
 
-func GetRootCmd(logger *log.Logger) *cobra.Command {
-
-	cmdDaemon := &cobra.Command{
-		Use:   "daemon",
-		Short: "Start tracking focus in sway",
-		Run:   cmdDaemon(logger),
+// Version prints the build version for --version.
+func (Args) Version() string {
+	build, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
 	}
 
-	mouseFollowsFocusFlag(cmdDaemon)
-	cmdDaemon.Flags().Bool("autoconfig", true,
-		"Automatically configure the layout and start clipman")
-	cmdDaemon.Flags().Bool("default-keybindings", false,
-		"Add default keybindings")
-
-	cmdMRUList := &cobra.Command{
-		Use:   "mru-list",
-		Short: "Print a list of MRU window IDs",
-		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Print(daemon.RemoteCall("Daemon.RemoteWinList", daemon.RPCArgs{}))
-		},
-	}
-
-	cmdFzfSwitcher := &cobra.Command{
-		Use:   "switcher",
-		Short: "Run fzf with a list of windows",
-		Run:   CmdFzfSwitcher,
-	}
-
-	cmdFzfPickWin := &cobra.Command{
-		Use:   "pick-win",
-		Short: "Run fzf with a list of windows to pick",
-		Run:   CmdFzfPickWin,
-	}
-
-	cmdFzfPickSpace := &cobra.Command{
-		Use:   "pick-space",
-		Short: "Run fzf with a list of workspaces to pick",
-		Run:   CmdFzfPickSpace,
-	}
-
-	cmdFzfPath := &cobra.Command{
-		Use:   "path",
-		Short: "Run fzf with a list of executable files from PATH",
-		Long: "Run fzf with a list of executable files from PATH, with all the " +
-			"dirs being watched for changes.",
-		Run: CmdFzfPath,
-	}
-
-	cmdFzfPickClip := &cobra.Command{
-		Use:   "clipboard",
-		Short: "Run fzf with your clipboard history and copy the selection",
-		Run:   CmdFzfClipboard,
-	}
-
-	cmdFzf := &cobra.Command{
-		Use:   "fzf",
-		Short: "Pure FZF versions of the switcher and pickers",
-		Long: "Pure FZF versions of the switcher and pickers, which allows them " +
-			"to be rendered directly in the terminal.",
-	}
-
-	cmdFzf.AddCommand(cmdFzfSwitcher, cmdFzfPickWin, cmdFzfPickSpace, cmdFzfPath, cmdFzfPickClip)
-
-	cmdUserCmd := &cobra.Command{
-		Use:     "usr-cmd",
-		Short:   "Run a user command with a specific name and optional args",
-		Example: "sway-yasm usr-cmd resize-toggle -- -f=1",
-		Run:     CmdUsrCmd,
-		// Args:    cobra.ExactArgs(1),
-	}
-
-	cmdSwitcher := &cobra.Command{
-		Use:   "switcher",
-		Short: "Show the window switcher window using foot",
-		Long: "Show the window switcher window using foot in the Most Recently " +
-			"Used order. The list can be traversed by pressing Tab or arrows.",
-		Run: CmdSwitcher,
-	}
-
-	cmdPickWin := &cobra.Command{
-		Use:   "pick-win",
-		Short: "Show the window picker using foot",
-		Run:   CmdPickWin,
-	}
-
-	cmdPickSpace := &cobra.Command{
-		Use:   "pick-space",
-		Short: "Show the workspace picker using foot",
-		Run:   CmdPickSpace,
-	}
-
-	cmdPath := &cobra.Command{
-		Use:   "path",
-		Short: "Show the +x files from PATH using foot",
-		Long: "Show the +x files from PATH using foot, with all the dirs being " +
-			"watched for changes.",
-		Run: CmdPath,
-	}
-
-	cmdWinToSpace := &cobra.Command{
-		Use:   "win-to-space",
-		Short: "Move the current window to a specific workspace",
-		Run:   CmdWinToSpace,
-		Args:  cobra.ExactArgs(1),
-	}
-
-	cmdConfig := &cobra.Command{
-		Use:   "config",
-		Short: "Change the config of a running daemon process",
-		Run:   CmdConfig,
-	}
-	mouseFollowsFocusFlag(cmdConfig)
-
-	cmdClipboard := &cobra.Command{
-		Use:   "clipboard",
-		Short: "Set the clipboard contents from the history",
-		Run:   CmdClipboard,
-	}
-
-	var rootCmd = &cobra.Command{
-		Use: "sway-yasm",
-		Run: CmdRoot,
-	}
-	rootCmd.AddCommand(cmdDaemon, cmdMRUList, cmdSwitcher, cmdPickWin, cmdConfig,
-		cmdPickSpace, cmdPath, cmdUserCmd, cmdWinToSpace, cmdClipboard, cmdFzf)
-	rootCmd.Flags().Bool("version", false,
-		"Print version and exit")
-
-	return rootCmd
+	return build.Main.Version
 }
 
-func cmdDaemon(logger *log.Logger) func(cmd *cobra.Command, args []string) {
-	return func(cmd *cobra.Command, args []string) {
-		mouseFollow, _ := cmd.Flags().GetBool("mouse-follows-focus")
-		autoconfig, _ := cmd.Flags().GetBool("autoconfig")
-		defaultKeybindings, _ := cmd.Flags().GetBool("default-keybindings")
-		d := &daemon.Daemon{
-			MouseFollowsFocus:  mouseFollow,
-			Autoconfig:         autoconfig,
-			DefaultKeybindings: defaultKeybindings,
-			Logger:             logger,
-		}
-		if mouseFollow {
-			d.Logger.Println("Mouse follows focus enabled")
-		}
+// FzfCmd defines the pure fzf subcommands.
+type FzfCmd struct {
+	Switcher  *struct{} `arg:"subcommand:switcher" help:"Run fzf with a list of windows"`
+	PickWin   *struct{} `arg:"subcommand:pick-win" help:"Run fzf with a list of windows to pick"`
+	PickSpace *struct{} `arg:"subcommand:pick-space" help:"Run fzf with a list of workspaces to pick"`
+	Path      *struct{} `arg:"subcommand:path" help:"Run fzf with a list of executable files from PATH"`
+	Clipboard *struct{} `arg:"subcommand:clipboard" help:"Run fzf with your clipboard history and copy the selection"`
+}
 
-		d.Start()
+// DaemonCmd defines the daemon flags.
+type DaemonCmd struct {
+	MouseFollowsFocus  bool `arg:"--mouse-follows-focus" help:"Calls 'input ... map_to_output OUTPUT' on each focus"`
+	Autoconfig         bool `arg:"--autoconfig" default:"true" help:"Automatically configure the layout and start clipman"`
+	DefaultKeybindings bool `arg:"--default-keybindings" help:"Add default keybindings"`
+}
+
+// UsrCmd defines the usr-cmd positional args.
+type UsrCmd struct {
+	Name string   `arg:"positional,required" help:"User command name"`
+	Args []string `arg:"positional" help:"Optional arguments, prefixed with --"`
+}
+
+// WinToSpaceCmd defines the win-to-space positional arg.
+type WinToSpaceCmd struct {
+	SpaceNum int `arg:"positional,required" help:"Workspace number"`
+}
+
+// ConfigCmd defines the config flags.
+type ConfigCmd struct {
+	MouseFollowsFocus bool `arg:"--mouse-follows-focus" help:"Calls 'input ... map_to_output OUTPUT' on each focus"`
+}
+
+// Parse parses the CLI args and runs the selected command.
+func Parse(logger *log.Logger) {
+	var args Args
+	p := arg.MustParse(&args)
+
+	switch {
+	case args.Daemon != nil:
+		CmdDaemon(logger, args.Daemon)
+	case args.MRUList != nil:
+		CmdMRUList()
+	case args.Fzf != nil:
+		cmdFzf(p, args.Fzf)
+	case args.UsrCmd != nil:
+		CmdUsrCmd(args.UsrCmd.Name, args.UsrCmd.Args)
+	case args.Switcher != nil:
+		CmdSwitcher()
+	case args.PickWin != nil:
+		CmdPickWin()
+	case args.PickSpace != nil:
+		CmdPickSpace()
+	case args.Path != nil:
+		CmdPath()
+	case args.WinToSpace != nil:
+		CmdWinToSpace(args.WinToSpace.SpaceNum)
+	case args.Config != nil:
+		CmdConfig(args.Config.MouseFollowsFocus)
+	case args.Clipboard != nil:
+		CmdClipboard()
+	case args.Help != nil:
+		_ = p.WriteHelpForSubcommand(os.Stdout)
+	default:
+		CmdRoot()
 	}
+}
+
+func cmdFzf(p *arg.Parser, args *FzfCmd) {
+	switch {
+	case args.Switcher != nil:
+		CmdFzfSwitcher()
+	case args.PickWin != nil:
+		CmdFzfPickWin()
+	case args.PickSpace != nil:
+		CmdFzfPickSpace()
+	case args.Path != nil:
+		CmdFzfPath()
+	case args.Clipboard != nil:
+		CmdFzfClipboard()
+	default:
+		_ = p.WriteHelpForSubcommand(os.Stdout, "fzf")
+	}
+}
+
+// ///// ///// /////
+
+// ///// DAEMON
+
+// ///// ///// /////
+
+func CmdDaemon(logger *log.Logger, args *DaemonCmd) {
+	d := &daemon.Daemon{
+		MouseFollowsFocus:  args.MouseFollowsFocus,
+		Autoconfig:         args.Autoconfig,
+		DefaultKeybindings: args.DefaultKeybindings,
+		Logger:             logger,
+	}
+	if args.MouseFollowsFocus {
+		d.Logger.Println("Mouse follows focus enabled")
+	}
+
+	d.Start()
+}
+
+func CmdMRUList() {
+	ctx := context.Background()
+	c := newRpcClient()
+	defer c.Close()
+
+	res, err := c.WinList(ctx)
+	if err != nil {
+		log.Fatal("rpc error: ", err)
+	}
+	fmt.Print(res)
 }
 
 // ///// ///// /////
@@ -188,8 +177,8 @@ func cmdDaemon(logger *log.Logger) func(cmd *cobra.Command, args []string) {
 // TODO open on all visible outputs, as screen session clients
 // use https://github.com/rajveermalviya/go-wayland
 
-func CmdSwitcher(_ *cobra.Command, _ []string) {
-	if !shouldOpen() {
+func CmdSwitcher() {
+	if !shouldOpenRpc() {
 		log.Fatal("fzf error: already open")
 	}
 	_, err := run(shellSwitcher)
@@ -198,8 +187,8 @@ func CmdSwitcher(_ *cobra.Command, _ []string) {
 	}
 }
 
-func CmdPickWin(_ *cobra.Command, _ []string) {
-	if !shouldOpen() {
+func CmdPickWin() {
+	if !shouldOpenRpc() {
 		log.Fatal("fzf error: already open")
 	}
 	_, err := run(shellPickWin)
@@ -208,8 +197,8 @@ func CmdPickWin(_ *cobra.Command, _ []string) {
 	}
 }
 
-func CmdPickSpace(_ *cobra.Command, _ []string) {
-	if !shouldOpen() {
+func CmdPickSpace() {
+	if !shouldOpenRpc() {
 		log.Fatal("fzf error: already open")
 	}
 	_, err := run(shellPickSpace)
@@ -218,8 +207,8 @@ func CmdPickSpace(_ *cobra.Command, _ []string) {
 	}
 }
 
-func CmdPath(_ *cobra.Command, _ []string) {
-	if !shouldOpen() {
+func CmdPath() {
+	if !shouldOpenRpc() {
 		log.Fatal("fzf error: already open")
 	}
 	_, err := run(shellPath)
@@ -228,8 +217,8 @@ func CmdPath(_ *cobra.Command, _ []string) {
 	}
 }
 
-func CmdClipboard(_ *cobra.Command, _ []string) {
-	if !shouldOpen() {
+func CmdClipboard() {
+	if !shouldOpenRpc() {
 		log.Fatal("fzf error: already open")
 	}
 
@@ -245,75 +234,57 @@ func CmdClipboard(_ *cobra.Command, _ []string) {
 
 // ///// ///// /////
 
-func CmdRoot(cmd *cobra.Command, _ []string) {
-	version, _ := cmd.Flags().GetBool("version")
+func CmdRoot() {
+	fmt.Println(dedent.Dedent(strings.Trim(`
+	sway-yasm: SWAY Yet Another Sway Manager
 
-	if version {
-		build, ok := debug.ReadBuildInfo()
-		if !ok {
-			panic("No build info available")
-		}
-		fmt.Println(build.Main.Version)
-		os.Exit(0)
-	} else {
-		fmt.Println(fmt.Sprintf(dedent.Dedent(strings.Trim(`
-		sway-yasm: SWAY Yet Another Sway Manager
-		
-		Daemon for managing Sway WM windows, workspaces, outputs, clipboard and PATH
-		using FZF, both as a floating window and in the terminal.
-		
-		Usage:
-		
-		$ sway-yasm daemon --autoconfig --default-keybindings
-		$ sway-yasm switcher
-		$ sway-yasm help`, " \n"))))
-	}
+	Daemon for managing Sway WM windows, workspaces, outputs, clipboard and PATH
+	using FZF, both as a floating window and in the terminal.
+
+	Usage:
+
+	$ sway-yasm daemon --autoconfig --default-keybindings
+	$ sway-yasm switcher
+	$ sway-yasm --help`, " \n")))
 }
 
-func CmdUsrCmd(_ *cobra.Command, args []string) {
-	usrArgs := ""
-	if len(args) > 1 {
-		usrArgs = strings.Join(args[1:], " ")
-	}
+func CmdUsrCmd(name string, args []string) {
+	usrArgs := strings.Join(args, " ")
 
-	result, err := daemon.RemoteCall("Daemon.RemoteUsrCmd", daemon.RPCArgs{
-		UsrCmd:  args[0],
-		UsrArgs: usrArgs,
-	})
+	ctx := context.Background()
+	c := newRpcClient()
+	defer c.Close()
+
+	result, err := c.UsrCmd(ctx, name, usrArgs)
 	if err != nil {
 		fmt.Printf("error: %s", err)
 	}
 
 	// TODO allow for fzf
-	fmt.Printf(result)
+	fmt.Print(result)
 }
 
-func CmdWinToSpace(_ *cobra.Command, args []string) {
-	id, err := strconv.Atoi(args[0])
-	if err != nil {
-		log.Fatalf("error: %s", err)
-	}
+func CmdWinToSpace(spaceNum int) {
+	ctx := context.Background()
+	c := newRpcClient()
+	defer c.Close()
 
-	_, err = daemon.RemoteCall("Daemon.RemoteWinToSpace", daemon.RPCArgs{
-		SpaceNum: id,
-	})
+	err := c.WinToSpace(ctx, spaceNum)
 	if err != nil {
 		log.Fatalf("rpc error: %s", err)
 	}
 }
 
-func CmdConfig(cmd *cobra.Command, _ []string) {
-	mouseFollow, _ := cmd.Flags().GetBool("mouse-follows-focus")
-	result, err := daemon.RemoteCall("Daemon.RemoteSetConfig", daemon.RPCArgs{
-		MouseFollowsFocus: mouseFollow,
-	})
+func CmdConfig(mouseFollow bool) {
+	ctx := context.Background()
+	c := newRpcClient()
+	defer c.Close()
+
+	err := c.SetConfig(ctx, mouseFollow)
 	if err != nil {
 		log.Fatalf("rpc error: %s", err)
 	}
 
-	if result != "" {
-		log.Fatal("config error")
-	}
 	fmt.Println("Config updated:")
 	fmt.Printf("- mouse follows focus: %t\n", mouseFollow)
 	// TODO print out the current config (as yaml)
@@ -345,38 +316,33 @@ func matchPrefixID(result string) (int, error) {
 	return strconv.Atoi(match[1])
 }
 
-func shouldOpen() bool {
+func newRpcClient() *rpcclient.Client {
+	c, err := rpcclient.New(context.Background(), types.RpcAddr())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	return c
+}
+
+func shouldOpenRpc() bool {
 	pid := os.Getpid()
-	shouldOpen, err := daemon.RemoteCall("Daemon.RemoteShouldOpen", daemon.RPCArgs{PID: pid})
+
+	ctx := context.Background()
+	c, err := rpcclient.New(ctx, types.RpcAddr())
+	if err != nil {
+		log.Printf("rpc error: %s", err)
+		return false
+	}
+	defer c.Close()
+
+	shouldOpen, err := c.ShouldOpen(ctx, pid)
 	if err != nil {
 		log.Printf("rpc error: %s", err)
 		return false
 	}
 
-	return shouldOpen == "true"
-}
-
-func runFZF(cmd string, input *string) (string, error) {
-	shell := os.Getenv("SHELL")
-	if len(shell) == 0 {
-		shell = "sh"
-	}
-	if daemon.IsLightMode() {
-		cmd = strings.TrimRight(cmd, " \n") + shellFzfLight
-	}
-
-	fzf := exec.Command(shell, "-c", cmd)
-	fzf.Stdin = bytes.NewBuffer([]byte(*input))
-
-	// bind the UI
-	fzf.Stderr = os.Stderr
-	// read the result
-	result, err := fzf.Output()
-	if err != nil {
-		return "", err
-	}
-
-	return string(result), nil
+	return shouldOpen
 }
 
 func run(cmd string) (string, error) {
